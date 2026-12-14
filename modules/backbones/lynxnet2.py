@@ -2,7 +2,11 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-from modules.commons.common_layers import SinusoidalPosEmb, SwiGLU, ATanGLU, Transpose, AdamWLinear
+from modules.commons.common_layers import (
+    SinusoidalPosEmb, SwiGLU, ATanGLU, SoftSignGLU, Transpose, AdamWLinear,
+    NHWCConv1d, default_conv_weight_init
+)
+from modules.commons.common_layers import MixedPrecisionLayerNorm as LayerNorm
 from utils.hparams import hparams
 
 
@@ -14,16 +18,20 @@ class LYNXNet2Block(nn.Module):
             _glu = SwiGLU()
         elif glu_type == 'atanglu':
             _glu = ATanGLU()
+        elif glu_type == 'softsign_glu':
+            _glu = SoftSignGLU()
         else:
             raise ValueError(f'{glu_type} is not a valid activation')
         if float(dropout) > 0.:
             _dropout = nn.Dropout(dropout)
         else:
             _dropout = nn.Identity()
+        _dwconv = NHWCConv1d(dim, dim, kernel_size=kernel_size, padding=kernel_size // 2,
+                             groups=dim, init_method=default_conv_weight_init)
         self.net = nn.Sequential(
-            nn.LayerNorm(dim),
+            LayerNorm(dim),
             Transpose((1, 2)),
-            nn.Conv1d(dim, dim, kernel_size=kernel_size, padding=kernel_size // 2, groups=dim),
+            _dwconv,
             Transpose((1, 2)),
             nn.Linear(dim, inner_dim * 2),
             _glu,
@@ -77,25 +85,38 @@ class LYNXNet2(nn.Module):
         nn.init.kaiming_normal_(self.conditioner_projection.weight)
         nn.init.zeros_(self.output_projection.weight)
 
-    def forward(self, spec, diffusion_step, cond):
+    def forward(self, spec, diffusion_step, cond, diffusion_step_2=None, mask=None):
         """
         :param spec: [B, F, M, T]
-        :param diffusion_step: [B, 1]
+        :param diffusion_step: [B] or [B, 1] when mask is None; [B, 1] otherwise.
         :param cond: [B, H, T]
-        :return:
+        :param diffusion_step_2: [B, 1], required when mask is provided; ignored otherwise.
+        :param mask: Optional [B, T] weights blending the two timestep embeddings.
+        :return: [B, F, M, T]
         """
 
         if self.n_feats == 1:
             x = spec[:, 0]  # [B, M, T]
         else:
-            x = spec.flatten(start_dim=1, end_dim=2)  # [B, F x M, T]
+            x = spec.flatten(start_dim=1, end_dim=2)  # [B, F*M, T]
 
-        x = self.input_projection(x.transpose(1, 2)) # [B, T, F x M]
+        x = self.input_projection(x.transpose(1, 2)) # [B, T, C]
         if self.use_conditioner_cache:
             x = x + self.conditioner_projection(cond).transpose(1, 2)
         else:
             x = x + self.conditioner_projection(cond.transpose(1, 2))
-        x = x + self.diffusion_embedding(diffusion_step).unsqueeze(1)
+        
+        if mask is not None:
+            step = torch.cat((diffusion_step, diffusion_step_2), dim=0)
+            step = self.diffusion_embedding(step)
+            step, step_2 = torch.split(step, x.shape[0], dim=0) #[B, 1, C]
+            mask = mask.to(x).unsqueeze(-1) # [B, T, 1]
+            x = x + step + (step_2 - step) * mask
+        else:
+            step = self.diffusion_embedding(diffusion_step)
+            if step.dim() == 2:
+                step = step.unsqueeze(1)
+            x = x + step
 
         for layer in self.residual_layers:
             x = layer(x)
@@ -104,7 +125,7 @@ class LYNXNet2(nn.Module):
         x = self.norm(x)
 
         # output projection
-        x = self.output_projection(x).transpose(1, 2)  # [B, 128, T]
+        x = self.output_projection(x).transpose(1, 2)  # [B, F*M, T]
 
         if self.n_feats == 1:
             x = x[:, None, :, :]

@@ -7,7 +7,6 @@ from typing import List, Tuple
 import librosa
 import numpy as np
 import torch
-import torch.nn as nn
 import torch.nn.functional as F
 import tqdm
 from scipy import interpolate
@@ -20,6 +19,7 @@ from modules.fastspeech.tts_modules import (
 )
 from modules.toplevel import DiffSingerVariance
 from utils import load_ckpt
+from utils.binarizer_utils import SinusoidalSmoothingConv1d, dur_sec_to_frames
 from utils.hparams import hparams
 from utils.infer_utils import resample_align_curve
 from utils.phoneme_utils import load_phoneme_dictionary
@@ -46,19 +46,7 @@ class DiffSingerVarianceInfer(BaseSVSInfer):
         self.lr = LengthRegulator()
         self.rr = RhythmRegulator()
         smooth_kernel_size = round(hparams['midi_smooth_width'] / self.timestep)
-        self.smooth = nn.Conv1d(
-            in_channels=1,
-            out_channels=1,
-            kernel_size=smooth_kernel_size,
-            bias=False,
-            padding='same',
-            padding_mode='replicate'
-        ).eval().to(self.device)
-        smooth_kernel = torch.sin(torch.from_numpy(
-            np.linspace(0, 1, smooth_kernel_size).astype(np.float32) * np.pi
-        ).to(self.device))
-        smooth_kernel /= smooth_kernel.sum()
-        self.smooth.weight.data = smooth_kernel[None, None]
+        self.smooth = SinusoidalSmoothingConv1d(smooth_kernel_size).eval().to(self.device)
 
         glide_types = hparams.get('glide_types', [])
         assert 'none' not in glide_types, 'Type name \'none\' is reserved and should not appear in glide_types.'
@@ -116,7 +104,7 @@ class DiffSingerVarianceInfer(BaseSVSInfer):
                     else 0
                 )
                 for p in param['ph_seq'].split()
-            ]).to(self.device)  # [B=1, T_ph]
+            ]).to(self.device)[None]  # [B=1, T_ph]
             batch['languages'] = languages
         txt_tokens = torch.LongTensor([
             self.phoneme_dictionary.encode(param['ph_seq'], lang=lang)
@@ -147,9 +135,9 @@ class DiffSingerVarianceInfer(BaseSVSInfer):
         note_rest = torch.from_numpy(note_rest).to(self.device)[None]  # [B=1, T_n]
 
         T_n = note_midi.shape[1]
-        note_dur_sec = torch.from_numpy(np.array([param['note_dur'].split()], np.float32)).to(self.device)  # [B=1, T_n]
-        note_acc = torch.round(torch.cumsum(note_dur_sec, dim=1) / self.timestep + 0.5).long()
-        note_dur = torch.diff(note_acc, dim=1, prepend=note_acc.new_zeros(1, 1))
+        note_dur = dur_sec_to_frames(
+            np.array([param['note_dur'].split()], np.float32), self.timestep, device=self.device
+        )  # [B=1, T_n]
         mel2note = self.lr(note_dur)  # [B=1, T_s]
         T_s = mel2note.shape[1]
 
@@ -176,8 +164,7 @@ class DiffSingerVarianceInfer(BaseSVSInfer):
             ph_dur_sec = torch.from_numpy(
                 np.array([param['ph_dur'].split()], np.float32)
             ).to(self.device)  # [B=1, T_ph]
-            ph_acc = torch.round(torch.cumsum(ph_dur_sec, dim=1) / self.timestep + 0.5).long()
-            ph_dur = torch.diff(ph_acc, dim=1, prepend=ph_acc.new_zeros(1, 1))
+            ph_dur = dur_sec_to_frames(ph_dur_sec, self.timestep, device=self.device)  # [B=1, T_ph]
             mel2ph = self.lr(ph_dur, txt_tokens == 0)
             if mel2ph.shape[1] != T_s:  # Align phones with notes
                 mel2ph = F.pad(mel2ph, [0, T_s - mel2ph.shape[1]], value=mel2ph[0, -1])
@@ -229,26 +216,45 @@ class DiffSingerVarianceInfer(BaseSVSInfer):
             ph_midi = frame_midi_pitch.new_zeros(1, T_ph + 1).scatter_add(
                 1, mel2ph, frame_midi_pitch / mel2pdur
             )[:, 1:]
+            # Phones collapsed to 0 frames receive no scatter contribution;
+            # fall back to the pitch value at their position on the time axis.
+            zero_dur = ph_dur <= 0
+            if zero_dur.any():
+                dur_cum = torch.cumsum(ph_dur, dim=1)
+                bound = torch.cat(
+                    [dur_cum.new_zeros(dur_cum.shape[0], 1), dur_cum[:, :-1]], dim=1
+                ).clamp(min=0, max=T_s - 1)
+                ph_midi = torch.where(zero_dur, torch.gather(frame_midi_pitch, 1, bound), ph_midi)
         else:
             # Phone durations are not available, calculate word-level MIDI instead.
             mel2wdur = torch.gather(F.pad(word_dur, [1, 0], value=1), 1, mel2word)
             w_midi = frame_midi_pitch.new_zeros(1, T_w + 1).scatter_add(
                 1, mel2word, frame_midi_pitch / mel2wdur
             )[:, 1:]
+            # Words collapsed to 0 frames receive no scatter contribution;
+            # fall back to the pitch value at their position on the time axis.
+            zero_dur = word_dur <= 0
+            if zero_dur.any():
+                dur_cum = torch.cumsum(word_dur, dim=1)
+                bound = torch.cat(
+                    [dur_cum.new_zeros(dur_cum.shape[0], 1), dur_cum[:, :-1]], dim=1
+                ).clamp(min=0, max=T_s - 1)
+                w_midi = torch.where(zero_dur, torch.gather(frame_midi_pitch, 1, bound), w_midi)
             # Convert word-level MIDI to phoneme-level MIDI
             ph_midi = torch.gather(F.pad(w_midi, [1, 0]), 1, ph2word)
         ph_midi = ph_midi.round().long()
         batch['midi'] = ph_midi
 
         if load_pitch:
+            # Interpolate unvoiced parts before resampling.
             f0 = resample_align_curve(
-                np.array(param['f0_seq'].split(), np.float32),
+                interp_f0(np.array(param['f0_seq'].split(), np.float32))[0],
                 original_timestep=float(param['f0_timestep']),
                 target_timestep=self.timestep,
                 align_length=T_s
             )
             batch['pitch'] = torch.from_numpy(
-                librosa.hz_to_midi(interp_f0(f0)[0]).astype(np.float32)
+                librosa.hz_to_midi(f0).astype(np.float32)
             ).to(self.device)[None]
 
         if self.model.predict_dur:
@@ -442,19 +448,18 @@ class DiffSingerVarianceInfer(BaseSVSInfer):
                     param_copy[f'{v_name}_timestep'] = str(self.timestep)
 
                 # Restore ph_spk_mix and spk_mix
-                if 'ph_spk_mix' in param_copy and 'spk_mix' in param_copy:
-                    if 'ph_spk_mix_backup' in param_copy:
-                        if param_copy['ph_spk_mix_backup'] is None:
-                            del param_copy['ph_spk_mix']
-                        else:
-                            param_copy['ph_spk_mix'] = param_copy['ph_spk_mix_backup']
-                        del param['ph_spk_mix_backup']
-                    if 'spk_mix_backup' in param_copy:
-                        if param_copy['ph_spk_mix_backup'] is None:
-                            del param_copy['spk_mix']
-                        else:
-                            param_copy['spk_mix'] = param_copy['spk_mix_backup']
-                        del param['spk_mix_backup']
+                if 'ph_spk_mix_backup' in param_copy:
+                    if param_copy['ph_spk_mix_backup'] is None:
+                        param_copy.pop('ph_spk_mix', None)
+                    else:
+                        param_copy['ph_spk_mix'] = param_copy['ph_spk_mix_backup']
+                    del param_copy['ph_spk_mix_backup']
+                if 'spk_mix_backup' in param_copy:
+                    if param_copy['spk_mix_backup'] is None:
+                        param_copy.pop('spk_mix', None)
+                    else:
+                        param_copy['spk_mix'] = param_copy['spk_mix_backup']
+                    del param_copy['spk_mix_backup']
 
                 results.append(param_copy)
 

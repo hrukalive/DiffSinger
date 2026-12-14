@@ -3,7 +3,9 @@ from typing import Optional
 import torch
 import torch.nn as nn
 
-from modules.commons.common_layers import AdamWConv1d
+from modules.commons.common_layers import (
+    AdamWConv1d, MixedPrecisionLayerNorm, NHWCConv1d, default_conv_weight_init
+)
 
 
 class ConvNeXtBlock(nn.Module):
@@ -24,15 +26,16 @@ class ConvNeXtBlock(nn.Module):
 
     ):
         super().__init__()
-        self.dwconv = nn.Conv1d(dim, dim, kernel_size=7, padding=3, groups=dim)  # depthwise conv
+        self.dwconv = NHWCConv1d(dim, dim, kernel_size=7, padding=3, groups=dim,
+                                 init_method=default_conv_weight_init)  # depthwise conv
 
-        self.norm = nn.LayerNorm(dim, eps=1e-6)
+        self.norm = MixedPrecisionLayerNorm(dim, eps=1e-6)
         self.pwconv1 = nn.Linear(dim, intermediate_dim)  # pointwise/1x1 convs, implemented with linear layers
         self.act = nn.GELU()
         self.pwconv2 = nn.Linear(intermediate_dim, dim)
         self.gamma = (
             nn.Parameter(layer_scale_init_value * torch.ones(dim), requires_grad=True)
-            if layer_scale_init_value > 0
+            if layer_scale_init_value is not None and layer_scale_init_value > 0
             else None
         )
         # self.drop_path = DropPath(drop_path) if drop_path > 0. else nn.Identity()

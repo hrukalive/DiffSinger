@@ -17,7 +17,8 @@ def trans_key(raw_data, key):
         new_note_seq_list = []
         for note_seq in note_seq_list:
             if note_seq != "rest":
-                new_note_seq = librosa.midi_to_note(librosa.note_to_midi(note_seq) + key, unicode=False)
+                midi = librosa.note_to_midi(note_seq, round_midi=False) + key
+                new_note_seq = librosa.midi_to_note(midi, unicode=False, cents=midi % 1 != 0)
                 # new_note_seq = move_key(note_seq, key)
                 new_note_seq_list.append(new_note_seq)
             else:
@@ -39,17 +40,11 @@ def trans_key(raw_data, key):
 
 
 def resample_align_curve(points: np.ndarray, original_timestep: float, target_timestep: float, align_length: int):
-    t_max = (len(points) - 1) * original_timestep
     curve_interp = np.interp(
-        np.arange(0, t_max, target_timestep),
+        np.arange(align_length) * target_timestep,
         original_timestep * np.arange(len(points)),
         points
     ).astype(points.dtype)
-    delta_l = align_length - len(curve_interp)
-    if delta_l < 0:
-        curve_interp = curve_interp[:align_length]
-    elif delta_l > 0:
-        curve_interp = np.concatenate((curve_interp, np.full(delta_l, fill_value=curve_interp[-1])), axis=0)
     return curve_interp
 
 

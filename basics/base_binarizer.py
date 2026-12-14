@@ -1,11 +1,11 @@
 import json
 import pathlib
 import pickle
-import random
 import shutil
 import warnings
 from copy import deepcopy
 
+import matplotlib.pyplot as plt
 import numpy as np
 import torch
 from tqdm import tqdm
@@ -23,24 +23,18 @@ class BinarizationError(Exception):
 
 class BaseBinarizer:
     """
-        Base class for data processing.
-        1. *process* and *process_data_split*:
-            process entire data, generate the train-test split (support parallel processing);
-        2. *process_item*:
-            process singe piece of data;
-        3. *get_pitch*:
-            infer the pitch using some algorithm;
-        4. *get_align*:
-            get the alignment using 'mel2ph' format (see https://arxiv.org/abs/1905.09263).
-        5. phoneme encoder, voice encoder, etc.
+    Base class for dataset binarization.
 
-        Subclasses should define:
-        1. *load_metadata*:
-            how to read multiple datasets from files;
-        2. *train_item_names*, *valid_item_names*, *test_item_names*:
-            how to split the dataset;
-        3. load_ph_set:
-            the phoneme set.
+    process() loads metadata through load_meta_data(), splits items into
+    training and validation sets, and calls process_dataset() for each split.
+    process_dataset() calls process_item() and writes binary data and metadata.
+
+    Subclasses must implement load_meta_data() and process_item().
+    When data augmentation is enabled, subclasses must also implement
+    arrange_data_augmentation().
+
+    The base class provides the default train/validation split, item-name
+    properties, and phoneme dictionary loading.
     """
 
     def __init__(self, datasets=None, data_attrs=None):
@@ -133,15 +127,6 @@ class BaseBinarizer:
             if prefix in self.item_names:
                 valid_item_names[prefix] = 1
                 prefixes.pop(prefix)
-        # Add prefixes that exactly matches item name without speaker id to test set
-        for prefix in deepcopy(prefixes):
-            matched = False
-            for name in self.item_names:
-                if name.split(':')[-1] == prefix:
-                    valid_item_names[name] = 1
-                    matched = True
-            if matched:
-                prefixes.pop(prefix)
         # Add names with one of the remaining prefixes to test set
         for prefix in deepcopy(prefixes):
             matched = False
@@ -151,15 +136,6 @@ class BaseBinarizer:
                     matched = True
             if matched:
                 prefixes.pop(prefix)
-        for prefix in deepcopy(prefixes):
-            matched = False
-            for name in self.item_names:
-                if name.split(':')[-1].startswith(prefix):
-                    valid_item_names[name] = 1
-                    matched = True
-            if matched:
-                prefixes.pop(prefix)
-
         if len(prefixes) != 0:
             warnings.warn(
                 f'The following rules in test_prefixes have no matching names in the dataset: {", ".join(prefixes.keys())}',
@@ -206,9 +182,6 @@ class BaseBinarizer:
             )
         self.item_names = sorted(list(self.items.keys()))
         self._train_item_names, self._valid_item_names = self.split_train_valid_set(test_prefixes)
-
-        if self.binarization_args['shuffle']:
-            random.shuffle(self.item_names)
 
         self.binary_data_dir.mkdir(parents=True, exist_ok=True)
 
@@ -273,15 +246,16 @@ class BaseBinarizer:
         # Draw graph.
         xs = [display_phoneme(k) for k in keys]
         ys = [ph_count_map[k] for k in keys]
-        plt = distribution_to_figure(
+        fig = distribution_to_figure(
             title='Phoneme Distribution Summary',
             x_label='Phoneme', y_label='Number of occurrences',
             items=xs, values=ys, rotate=len(self.dictionaries) > 1
         )
         filename = self.binary_data_dir / 'phoneme_distribution.jpg'
-        plt.savefig(fname=filename,
+        fig.savefig(fname=filename,
                     bbox_inches='tight',
                     pad_inches=0.25)
+        plt.close(fig)  # pyplot keeps a reference to every open figure until it is closed
         print(f'| save summary to \'{filename}\'')
 
         # Check unrecognizable or missing phonemes

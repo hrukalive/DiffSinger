@@ -4,22 +4,23 @@ import os
 import pathlib
 
 import librosa
+import matplotlib.pyplot as plt
 import numpy as np
 import torch
 import torch.nn.functional as F
 from scipy import interpolate
 
 from basics.base_binarizer import BaseBinarizer, BinarizationError
-from basics.base_pe import BasePE
 from modules.fastspeech.tts_modules import LengthRegulator
-from modules.pe import initialize_pe
+from modules.pe import get_pitch_extractor
 from utils.binarizer_utils import (
-    SinusoidalSmoothingConv1d,
+    dur_sec_to_frames,
     get_mel2ph_torch,
     get_energy_librosa,
     get_breathiness,
     get_voicing,
     get_tension_base_harmonic,
+    get_smoothing_conv,
 )
 from utils.decomposed_waveform import DecomposedWaveform
 from utils.hparams import hparams
@@ -34,13 +35,13 @@ VARIANCE_ITEM_ATTRIBUTES = [
     'tokens',  # index numbers of phonemes, int64[T_ph,]
     'ph_dur',  # durations of phonemes, in number of frames, int64[T_ph,]
     'midi',  # phoneme-level mean MIDI pitch, int64[T_ph,]
-    'ph2word',  # similar to mel2ph format, representing number of phones within each note, int64[T_ph,]
-    'mel2ph',  # mel2ph format representing number of frames within each phone, int64[T_s,]
+    'ph2word',  # word index of each phoneme, int64[T_ph,]
+    'mel2ph',  # phoneme index of each mel frame, int64[T_s,]
     'note_midi',  # note-level MIDI pitch, float32[T_n,]
     'note_rest',  # flags for rest notes, bool[T_n,]
     'note_dur',  # durations of notes, in number of frames, int64[T_n,]
     'note_glide',  # flags for glides, 0 = none, 1 = up, 2 = down, int64[T_n,]
-    'mel2note',  # mel2ph format representing number of frames within each note, int64[T_s,]
+    'mel2note',  # note index of each mel frame, int64[T_s,]
     'base_pitch',  # interpolated and smoothed frame-level MIDI pitch, float32[T_s,]
     'pitch',  # actual pitch in semitones, float32[T_s,]
     'uv',  # unvoiced masks (only for objective evaluation metrics), bool[T_s,]
@@ -51,15 +52,6 @@ VARIANCE_ITEM_ATTRIBUTES = [
 ]
 WAV_CANDIDATE_EXTENSIONS = ['.wav', '.flac']
 DS_INDEX_SEP = '#'
-
-# These operators are used as global variables due to a PyTorch shared memory bug on Windows platforms.
-# See https://github.com/pytorch/pytorch/issues/100358
-pitch_extractor: BasePE = None
-midi_smooth: SinusoidalSmoothingConv1d = None
-energy_smooth: SinusoidalSmoothingConv1d = None
-breathiness_smooth: SinusoidalSmoothingConv1d = None
-voicing_smooth: SinusoidalSmoothingConv1d = None
-tension_smooth: SinusoidalSmoothingConv1d = None
 
 
 class VarianceBinarizer(BaseBinarizer):
@@ -107,21 +99,23 @@ class VarianceBinarizer(BaseBinarizer):
             if not isinstance(ds, list):
                 ds = [ds]
             self.cached_ds[cache_key] = ds
-            ds = ds[idx]
+            ds = ds[0] if cache_key == item_name_with_idx else ds[idx]
         return ds.get(attr)
 
     def load_meta_data(self, raw_data_dir: pathlib.Path, ds_id, spk, lang):
         meta_data_dict = {}
+        ph_map = self.ph_maps.get(lang, {})
 
         with open(raw_data_dir / self.transcription_file[ds_id], 'r', encoding='utf8') as f:
             for utterance_label in csv.DictReader(f):
                 utterance_label: dict
                 item_name = utterance_label['name']
-                item_idx = int(item_name.rsplit(DS_INDEX_SEP, maxsplit=1)[-1]) if DS_INDEX_SEP in item_name else 0
-                utterance_label['ph_seq'] = ' '.join([self.ph_maps.get(lang, {}).get(ph, ph) for ph in utterance_label['ph_seq'].split()])
+                item_base_name, *item_seg_idx = item_name.rsplit(DS_INDEX_SEP, maxsplit=1)
+                item_idx = int(item_seg_idx[0]) if item_seg_idx else 0
+
                 def require(attr, optional=False):
                     if self.prefer_ds:
-                        value = self.load_attr_from_ds(ds_id, item_name, attr, item_idx)
+                        value = self.load_attr_from_ds(ds_id, item_base_name, attr, item_idx)
                     else:
                         value = None
                     if value is None:
@@ -143,6 +137,7 @@ class VarianceBinarizer(BaseBinarizer):
                         f'If you are using DS files instead of waveform files, please set \'prefer_ds\' to true.'
                     )
 
+                ph_seq = [ph_map.get(ph, ph) for ph in require('ph_seq').split()]
                 temp_dict = {
                     'ds_idx': item_idx,
                     'spk_id': self.spk_map[spk],
@@ -156,11 +151,11 @@ class VarianceBinarizer(BaseBinarizer):
                             if self.phoneme_dictionary.is_cross_lingual(p if '/' in p else f'{lang}/{p}')
                             else 0
                         )
-                        for p in utterance_label['ph_seq'].split()
+                        for p in ph_seq
                     ],
-                    'ph_seq': self.phoneme_dictionary.encode(require('ph_seq'), lang=lang),
+                    'ph_seq': self.phoneme_dictionary.encode(ph_seq, lang=lang),
                     'ph_dur': [float(x) for x in require('ph_dur').split()],
-                    'ph_text': require('ph_seq'),
+                    'ph_text': ' '.join(ph_seq),
                 }
 
                 assert len(temp_dict['ph_seq']) == len(temp_dict['ph_dur']), \
@@ -228,15 +223,16 @@ class VarianceBinarizer(BaseBinarizer):
         # Draw graph.
         midis = sorted(midi_map.keys())
         notes = [librosa.midi_to_note(m, unicode=False) for m in range(midis[0], midis[-1] + 1)]
-        plt = distribution_to_figure(
+        fig = distribution_to_figure(
             title='MIDI Pitch Distribution Summary',
             x_label='MIDI Key', y_label='Number of occurrences',
             items=notes, values=[midi_map.get(m, 0) for m in range(midis[0], midis[-1] + 1)]
         )
         filename = self.binary_data_dir / 'midi_distribution.jpg'
-        plt.savefig(fname=filename,
+        fig.savefig(fname=filename,
                     bbox_inches='tight',
                     pad_inches=0.25)
+        plt.close(fig)  # pyplot keeps a reference to every open figure until it is closed
         print(f'| save summary to \'{filename}\'')
 
         if self.use_glide_embed:
@@ -275,7 +271,6 @@ class VarianceBinarizer(BaseBinarizer):
         ds_id = int(ds_id)
         ds_seg_idx = meta_data['ds_idx']
         seconds = sum(meta_data['ph_dur'])
-        length = round(seconds / self.timestep)
         T_ph = len(meta_data['ph_seq'])
         processed_input = {
             'name': item_name,
@@ -283,16 +278,17 @@ class VarianceBinarizer(BaseBinarizer):
             'spk_id': meta_data['spk_id'],
             'spk_name': meta_data['spk_name'],
             'seconds': seconds,
-            'length': length,
             'languages': np.array(meta_data['lang_seq'], dtype=np.int64),
             'tokens': np.array(meta_data['ph_seq'], dtype=np.int64),
             'ph_text': meta_data['ph_text'],
         }
 
         ph_dur_sec = torch.FloatTensor(meta_data['ph_dur']).to(self.device)
-        ph_acc = torch.round(torch.cumsum(ph_dur_sec, dim=0) / self.timestep + 0.5).long()
-        ph_dur = torch.diff(ph_acc, dim=0, prepend=torch.LongTensor([0]).to(self.device))
+        ph_dur = dur_sec_to_frames(ph_dur_sec, self.timestep, device=self.device)
+        ph_acc = ph_dur.cumsum(0)  # frame boundaries, also used by the zero-duration fallback
+        length = int(ph_acc[-1])
         processed_input['ph_dur'] = ph_dur.cpu().numpy()
+        processed_input['length'] = length
 
         mel2ph = get_mel2ph_torch(
             self.lr, ph_dur_sec, length, self.timestep, device=self.device
@@ -307,22 +303,27 @@ class VarianceBinarizer(BaseBinarizer):
         else:
             waveform = None
 
-        global pitch_extractor
-        if pitch_extractor is None:
-            pitch_extractor = initialize_pe()
         f0 = uv = None
         if self.prefer_ds:
             f0_seq = self.load_attr_from_ds(ds_id, name, 'f0_seq', idx=ds_seg_idx)
             if f0_seq is not None:
+                f0_timestep = float(self.load_attr_from_ds(ds_id, name, 'f0_timestep', idx=ds_seg_idx))
+                # Interpolate unvoiced parts before resampling.
+                f0_points, uv_points = interp_f0(np.array(f0_seq.split(), np.float32))
                 f0 = resample_align_curve(
-                    np.array(f0_seq.split(), np.float32),
-                    original_timestep=float(self.load_attr_from_ds(ds_id, name, 'f0_timestep', idx=ds_seg_idx)),
+                    f0_points,
+                    original_timestep=f0_timestep,
                     target_timestep=self.timestep,
                     align_length=length
                 )
-                uv = f0 == 0
-                f0, _ = interp_f0(f0, uv)
+                uv = resample_align_curve(
+                    uv_points.astype(np.float32),
+                    original_timestep=f0_timestep,
+                    target_timestep=self.timestep,
+                    align_length=length
+                ) > 0.5
         if f0 is None:
+            pitch_extractor = get_pitch_extractor(hparams['pe'], hparams['pe_ckpt'], device=self.device)
             f0, uv = pitch_extractor.get_pitch(
                 waveform, samplerate=hparams['audio_sample_rate'], length=length,
                 hop_size=hparams['hop_size'], f0_min=hparams['f0_min'], f0_max=hparams['f0_max'],
@@ -341,6 +342,12 @@ class VarianceBinarizer(BaseBinarizer):
             ph_midi = pitch.new_zeros(T_ph + 1).scatter_add(
                 0, mel2ph, pitch / mel2dur
             )[1:]
+            # Phones collapsed to 0 frames receive no scatter contribution;
+            # fall back to the pitch value at their position on the time axis.
+            zero_dur = ph_dur <= 0
+            if zero_dur.any():
+                bound = torch.cat([ph_acc.new_zeros(1), ph_acc[:-1]]).clamp(min=0, max=length - 1)
+                ph_midi[zero_dur] = pitch[bound[zero_dur]]
             processed_input['midi'] = ph_midi.round().long().clamp(min=0, max=127).cpu().numpy()
 
         if hparams['predict_pitch']:
@@ -360,8 +367,7 @@ class VarianceBinarizer(BaseBinarizer):
             note_midi = torch.from_numpy(note_midi).to(self.device)
 
             note_dur_sec = torch.FloatTensor(meta_data['note_dur']).to(self.device)
-            note_acc = torch.round(torch.cumsum(note_dur_sec, dim=0) / self.timestep + 0.5).long()
-            note_dur = torch.diff(note_acc, dim=0, prepend=torch.LongTensor([0]).to(self.device))
+            note_dur = dur_sec_to_frames(note_dur_sec, self.timestep, device=self.device)
             processed_input['note_dur'] = note_dur.cpu().numpy()
 
             mel2note = get_mel2ph_torch(
@@ -381,11 +387,9 @@ class VarianceBinarizer(BaseBinarizer):
             # 1. Get the frame-level MIDI pitch, which is a step function curve
             # 2. smoothen the pitch step curve as the base pitch curve
             frame_midi_pitch = torch.gather(F.pad(note_midi, [1, 0], value=0), 0, mel2note)
-            global midi_smooth
-            if midi_smooth is None:
-                midi_smooth = SinusoidalSmoothingConv1d(
-                    round(hparams['midi_smooth_width'] / self.timestep)
-                ).eval().to(self.device)
+            midi_smooth = get_smoothing_conv(
+                round(hparams['midi_smooth_width'] / self.timestep), self.device
+            )
             smoothed_midi_pitch = midi_smooth(frame_midi_pitch[None])[0]
             processed_input['base_pitch'] = smoothed_midi_pitch.cpu().numpy()
 
@@ -416,21 +420,27 @@ class VarianceBinarizer(BaseBinarizer):
                 energy_from_wav = True
 
             if energy_from_wav:
-                global energy_smooth
-                if energy_smooth is None:
-                    energy_smooth = SinusoidalSmoothingConv1d(
-                        round(hparams['energy_smooth_width'] / self.timestep)
-                    ).eval().to(self.device)
+                energy_smooth = get_smoothing_conv(
+                    round(hparams['energy_smooth_width'] / self.timestep), self.device
+                )
                 energy = energy_smooth(torch.from_numpy(energy).to(self.device)[None])[0].cpu().numpy()
 
             processed_input['energy'] = energy
 
-        # create a DecomposedWaveform object for further feature extraction
-        dec_waveform = DecomposedWaveform(
-            waveform, samplerate=hparams['audio_sample_rate'], f0=f0 * ~uv,
-            hop_size=hparams['hop_size'], fft_size=hparams['fft_size'], win_size=hparams['win_size'],
-            algorithm=hparams['hnsep']
-        ) if waveform is not None else None
+        # Only decompose audio when a required curve is missing from the DS file.
+        dec_waveform = None
+
+        def get_decomposed_waveform():
+            nonlocal dec_waveform
+            if dec_waveform is None:
+                if waveform is None:
+                    raise BinarizationError(f"Missing waveform for '{item_name}' to extract variance curves.")
+                dec_waveform = DecomposedWaveform(
+                    waveform, samplerate=hparams['audio_sample_rate'], f0=f0 * ~uv,
+                    hop_size=hparams['hop_size'], fft_size=hparams['fft_size'], win_size=hparams['win_size'],
+                    algorithm=hparams['hnsep']
+                )
+            return dec_waveform
 
         # Below: extract breathiness
         if hparams['predict_breathiness']:
@@ -449,16 +459,14 @@ class VarianceBinarizer(BaseBinarizer):
                     )
             if breathiness is None:
                 breathiness = get_breathiness(
-                    dec_waveform, None, None, length=length
+                    get_decomposed_waveform(), None, None, length=length
                 )
                 breathiness_from_wav = True
 
             if breathiness_from_wav:
-                global breathiness_smooth
-                if breathiness_smooth is None:
-                    breathiness_smooth = SinusoidalSmoothingConv1d(
-                        round(hparams['breathiness_smooth_width'] / self.timestep)
-                    ).eval().to(self.device)
+                breathiness_smooth = get_smoothing_conv(
+                    round(hparams['breathiness_smooth_width'] / self.timestep), self.device
+                )
                 breathiness = breathiness_smooth(torch.from_numpy(breathiness).to(self.device)[None])[0].cpu().numpy()
 
             processed_input['breathiness'] = breathiness
@@ -480,16 +488,14 @@ class VarianceBinarizer(BaseBinarizer):
                     )
             if voicing is None:
                 voicing = get_voicing(
-                    dec_waveform, None, None, length=length
+                    get_decomposed_waveform(), None, None, length=length
                 )
                 voicing_from_wav = True
 
             if voicing_from_wav:
-                global voicing_smooth
-                if voicing_smooth is None:
-                    voicing_smooth = SinusoidalSmoothingConv1d(
-                        round(hparams['voicing_smooth_width'] / self.timestep)
-                    ).eval().to(self.device)
+                voicing_smooth = get_smoothing_conv(
+                    round(hparams['voicing_smooth_width'] / self.timestep), self.device
+                )
                 voicing = voicing_smooth(torch.from_numpy(voicing).to(self.device)[None])[0].cpu().numpy()
 
             processed_input['voicing'] = voicing
@@ -511,16 +517,14 @@ class VarianceBinarizer(BaseBinarizer):
                     )
             if tension is None:
                 tension = get_tension_base_harmonic(
-                    dec_waveform, None, None, length=length, domain='logit'
+                    get_decomposed_waveform(), None, None, length=length, domain='logit'
                 )
                 tension_from_wav = True
 
             if tension_from_wav:
-                global tension_smooth
-                if tension_smooth is None:
-                    tension_smooth = SinusoidalSmoothingConv1d(
-                        round(hparams['tension_smooth_width'] / self.timestep)
-                    ).eval().to(self.device)
+                tension_smooth = get_smoothing_conv(
+                    round(hparams['tension_smooth_width'] / self.timestep), self.device
+                )
                 tension = tension_smooth(torch.from_numpy(tension).to(self.device)[None])[0].cpu().numpy()
 
             processed_input['tension'] = tension

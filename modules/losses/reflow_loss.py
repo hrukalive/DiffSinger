@@ -31,7 +31,7 @@ class RectifiedFlowLoss(nn.Module):
         weights = 0.398942 / t / (1 - t) * torch.exp(
             -0.5 * torch.log(t / (1 - t)) ** 2
         ) + eps
-        return weights[:, None, None, None]
+        return weights[:, None, None, :]
 
     def _forward(self, v_pred, v_gt, t=None):
         if self.log_norm:
@@ -41,10 +41,10 @@ class RectifiedFlowLoss(nn.Module):
 
     def forward(self, v_pred: Tensor, v_gt: Tensor, t: Tensor, non_padding: Tensor = None) -> Tensor:
         """
-        :param v_pred: [B, 1, M, T]
-        :param v_gt: [B, 1, M, T]
-        :param t: [B,]
-        :param non_padding: [B, T, M]
+        :param v_pred: [B, F, M, T]
+        :param v_gt: [B, F, M, T]
+        :param t: [B, 1] or [B, T]
+        :param non_padding: [B, T, 1] or [B, T, M]
         """
         v_pred, v_gt = self._mask_non_padding(v_pred, v_gt, non_padding)
         return self._forward(v_pred, v_gt, t=t).mean()
